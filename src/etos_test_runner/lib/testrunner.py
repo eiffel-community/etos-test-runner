@@ -358,6 +358,21 @@ class TestRunner:
             time.sleep(1)
         self._active_execution_span.add_event("terminal.wait_for_events.finished")
 
+    def _log_upload_summary(self):
+        """Log a summary of the files published to the log area to the user."""
+        published_reports = self.etos.config.get("published_report_count") or 0
+        published_artifacts = self.etos.config.get("published_artifact_count") or 0
+        summary = "Log area upload finished. Total files published: %d (%d log(s), %d artifact(s))"
+        summary_args = [
+            published_reports + published_artifacts,
+            published_reports,
+            published_artifacts,
+        ]
+        if self.log_area.failed_uploads:
+            summary += ", %d failed to upload"
+            summary_args.append(len(self.log_area.failed_uploads))
+        self.logger.info(summary, *summary_args, extra={"user_log": True})
+
     def execute(self):
         """Execute all tests in test suite.
 
@@ -404,16 +419,7 @@ class TestRunner:
                         "conclusion": "FAILED",
                         "description": "Test suite did not start successfully.",
                     }
-                published_reports = self.etos.config.get("published_report_count") or 0
-                published_artifacts = self.etos.config.get("published_artifact_count") or 0
-                self.logger.info(
-                    "Log area upload finished. Total files published: "
-                    "%d (%d log(s), %d artifact(s))",
-                    published_reports + published_artifacts,
-                    published_reports,
-                    published_artifacts,
-                    extra={"user_log": True},
-                )
+                self._log_upload_summary()
                 if self._outcome is None:
                     self.logger.info("Figure out test outcome.")
                     self._outcome = self.outcome(self._result, False, None, [])

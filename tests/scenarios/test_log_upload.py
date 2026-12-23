@@ -24,6 +24,7 @@ from pathlib import Path
 from shutil import rmtree
 from unittest import TestCase
 
+import requests
 from etos_lib.lib.debug import Debug
 
 from etos_test_runner.etr import ETR
@@ -31,6 +32,24 @@ from tests.library.fake_server import FakeServer
 from tests.library.handler import Handler
 
 # pylint:disable=too-many-locals
+
+
+class FailingUploadHandler(Handler):
+    """HTTP handler that rejects all uploads with 404 Not Found and a non-JSON body."""
+
+    uploads = []
+
+    def do_PUT(self):
+        """Reject the upload."""
+        self.uploads.append(self.path)
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = b"<html>Not Found</html>"
+        self.send_response(requests.codes["not_found"])
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
 
 SUITE = {
     "name": "Test ETOS API scenario",
@@ -233,6 +252,80 @@ class TestLogUpload(TestCase):
                         break
                 else:
                     raise AssertionError(f"{filename} was not attached to TestSuiteFinished event.")
+
+    def test_log_upload_failed_status(self):
+        """Test that a rejected upload is reported as failed when as_json is false."""
+        self._test_log_upload_failed_status(as_json=False)
+
+    def test_log_upload_failed_status_as_json(self):
+        """Test that a rejected upload is reported as failed when as_json is true."""
+        self._test_log_upload_failed_status(as_json=True)
+
+    def _test_log_upload_failed_status(self, as_json):
+        """Test that an upload rejected with an HTTP error status is reported as failed.
+
+        Approval criteria:
+            - An upload rejected with an HTTP error status shall be logged as failed, not as
+              uploaded.
+            - A rejected upload shall not be retried.
+            - A rejected log shall still be reported, so that the client sees it as missing.
+
+        Test steps::
+            1. Initialize and run ETR with a log area that rejects all uploads.
+            2. Verify that the rejected uploads were logged as failed, not as uploaded.
+            3. Verify that the rejected uploads were not retried.
+            4. Verify that the rejected logs were still attached to the TestSuiteFinished event.
+        """
+        environment = {
+            "ETOS_DISABLE_SENDING_EVENTS": "1",
+            "ETOS_DISABLE_RECEIVING_EVENTS": "1",
+            "ETOS_GRAPHQL_SERVER": "http://localhost/graphql",
+            "SUB_SUITE_URL": "http://localhost/download_suite",
+            "ENVIRONMENT_ID": "12345678-1234-5678-1234-567812345678",
+            "HOME": self.root,  # There is something weird with tox and HOME. This fixes it.
+        }
+        suite = deepcopy(SUITE)
+        suite["log_area"]["upload"]["as_json"] = as_json
+        handler = partial(FailingUploadHandler, suite)
+        FailingUploadHandler.uploads.clear()
+        log_name = f"{suite['recipes'][0]['testCase']['id']}_test_output.log"
+        with self.environ(environment), FakeServer(handler) as server:
+            os.environ["ETOS_GRAPHQL_SERVER"] = server.host
+            suite["log_area"]["upload"]["url"] = f"{server.host}/{{name}}"
+            self.logger.info(
+                "STEP: Initialize and run ETR with a log area that rejects all uploads."
+            )
+            etr = ETR()
+            with self.assertLogs("etos_test_runner.lib.log_area", level="INFO") as logs:
+                etr.run_etr()
+
+            self.logger.info("STEP: Verify that the rejected uploads were logged as failed.")
+            self.assertFalse([line for line in logs.output if "Uploaded log" in line])
+            self.assertTrue(
+                [line for line in logs.output if "HTTP 404 Not Found" in line and log_name in line]
+            )
+            self.assertTrue(
+                [
+                    line
+                    for line in logs.output
+                    if line.startswith("ERROR") and f"Failed to upload {log_name!r}" in line
+                ]
+            )
+
+            self.logger.info("STEP: Verify that the rejected uploads were not retried.")
+            self.assertIn(f"/{log_name}", FailingUploadHandler.uploads)
+            self.assertEqual(
+                len(FailingUploadHandler.uploads), len(set(FailingUploadHandler.uploads))
+            )
+
+            self.logger.info(
+                "STEP: Verify that the rejected logs were still attached to the event."
+            )
+            test_suite_finished = self.get_event(
+                "EiffelTestSuiteFinishedEvent", self.debug.events_published
+            )
+            names = [log["name"] for log in test_suite_finished.data.data.get("persistentLogs")]
+            self.assertIn(log_name, names)
 
     def test_log_upload_rename_file_too_long(self):
         """Test that log upload works and that it renames too long filenames.

@@ -52,6 +52,7 @@ class LogArea:
         self.log_area = suite.logArea
         self.logs = []
         self.artifacts = []
+        self.failed_uploads = []
 
     @property
     def persistent_logs(self):
@@ -305,6 +306,7 @@ class LogArea:
             upload["auth"] = self.__auth(**upload["auth"])
 
         checksums = {}
+        uploaded = False
         with open(log, "rb") as log_file:
             content = log_file.read()
             checksums["SHA-256"] = hashlib.sha256(content).hexdigest()
@@ -313,8 +315,18 @@ class LogArea:
                 try:
                     for response in request_generator:
                         self.logger.debug("%r", response)
-                        if not upload.get("as_json", True):
-                            self.logger.debug("%r", response.text)
+                        self.logger.debug("%r", response.text)
+                        if not response.ok:
+                            self.logger.error(
+                                "Failed to upload log %r to %r: HTTP %d %s. Response: %r",
+                                log,
+                                upload["url"],
+                                response.status_code,
+                                response.reason,
+                                response.text[:500],
+                            )
+                            break
+                        uploaded = True
                         self.logger.info("Uploaded log %r.", log)
                         self.logger.info("Upload URI          %r", upload["url"])
                         self.logger.info("Data:               %r", data)
@@ -325,6 +337,15 @@ class LogArea:
                     self.logger.error("%r", traceback.format_exc())
                     self.logger.error("Failed to upload log!")
                     self.logger.error("Attempted upload of %r", log)
+        if not uploaded:
+            # The file is still reported to the client, so that its download fails and the
+            # client can tell the user which files are missing.
+            self.failed_uploads.append(name)
+            self.logger.error(
+                "Failed to upload %r to the log area, it will be missing from the logs.",
+                name,
+                extra={"user_log": True},
+            )
         return upload["url"], checksums
 
     def __retry_upload(
@@ -341,12 +362,13 @@ class LogArea:
         :type file_contents: bytes
         :param timeout: How long, in seconds, to retry request.
         :type timeout: int or None
-        :param as_json: Whether or not to return json instead of response.
+        :param as_json: Whether or not a successful response must be JSON. Non-JSON successful
+                        responses are retried.
         :type as_json: bool
         :param request_kwargs: Keyword arguments for the requests command.
         :type request_kwargs: dict
-        :return: HTTP response or json.
-        :rtype: Response or dict
+        :return: HTTP response.
+        :rtype: Response
         """
         if timeout is None:
             timeout = self.etos.debug.default_http_timeout
@@ -359,10 +381,21 @@ class LogArea:
             try:
                 request = getattr(self.etos.http, verb.lower())
                 response = request(url, data=file_contents, **requests_kwargs)
-                if as_json:
-                    yield response.json()
-                else:
-                    yield response
+                # Error statuses are handled by the caller, whatever as_json is set to.
+                if as_json and response.ok:
+                    # The parsed body is not used, but a non-JSON response shall be retried.
+                    try:
+                        response.json()
+                    except JSONDecodeError:
+                        self.logger.warning(
+                            "Response to %s %s is not JSON: HTTP %d %s",
+                            verb,
+                            url,
+                            response.status_code,
+                            response.reason,
+                        )
+                        raise
+                yield response
                 break
             except (
                 ConnectionError,

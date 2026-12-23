@@ -141,7 +141,7 @@ def test_execution_span_is_active_during_test_execution(monkeypatch: pytest.Monk
     runner.verdict_matcher = Mock()
     runner.verdict_matcher.evaluate.return_value = None
     runner.logger = Mock()
-    runner.log_area = Mock()
+    runner.log_area = Mock(failed_uploads=[])
     runner.etos = Mock()
     runner.etos.config.get.return_value = 0
     runner.etos.events.send_test_suite_finished.return_value = SimpleNamespace(pretty="finished")
